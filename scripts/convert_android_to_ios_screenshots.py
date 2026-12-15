@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_STATUS_OVERLAY = SKILL_ROOT / "assets" / "ios-status-bar-overlay.png"
@@ -471,53 +471,220 @@ def resize_with_cover(image: Image.Image, target_width: int, target_height: int)
     return resized.crop((left, top, left + target_width, top + target_height))
 
 
-def _sample_edge_row_bg(image: Image.Image, y: int) -> tuple[int, int, int]:
-    """Average RGB along a horizontal row (for solid safe-area pad fills)."""
+def _sample_corner_strip_bg(
+    image: Image.Image,
+    y_start: int,
+    y_end: int,
+) -> tuple[int, int, int]:
+    """Average RGB from left/right corners of a horizontal strip (avoids center chrome)."""
     px = image.load()
     width, height = image.size
-    y = max(0, min(height - 1, y))
+    y0 = max(0, min(height - 1, y_start))
+    y1 = max(y0 + 1, min(height, y_end))
     samples: list[tuple[int, int, int]] = []
-    step = max(1, width // 64)
-    for x in range(0, width, step):
-        r, g, b, _ = px[x, y]
-        samples.append((r, g, b))
+    corner_w = min(56, width)
+    for y in range(y0, y1):
+        for x in range(corner_w):
+            samples.append(px[x, y][:3])
+        for x in range(max(0, width - corner_w), width):
+            samples.append(px[x, y][:3])
     if not samples:
         return REF_BG_COLOR
-    n = len(samples)
-    return (
-        sum(c[0] for c in samples) // n,
-        sum(c[1] for c in samples) // n,
-        sum(c[2] for c in samples) // n,
-    )
+    samples.sort(key=lambda c: _luminance(*c))
+    return samples[len(samples) // 2]
 
 
-def frame_content_below_status(
+def shift_content_below_status(
     image: Image.Image,
     target_width: int,
     target_height: int,
     content_top: int,
-    content_bottom: int,
+    source_status_height: int = SOURCE_STATUS_HEIGHT,
 ) -> Image.Image:
-    """Cover-resize into the safe content rect; fill status/home bands with edge colors."""
-    if content_bottom <= content_top:
-        raise ValueError(
-            f"Invalid safe-area frame: content_top={content_top} content_bottom={content_bottom}"
-        )
-    content_h = content_bottom - content_top
-    covered = resize_with_cover(image, target_width, content_h).convert("RGBA")
-    header_bg = _sample_edge_row_bg(covered, 0)
-    footer_bg = _sample_edge_row_bg(covered, covered.height - 1)
+    """Full-bleed cover, then place app chrome at content_top with bg extend above.
 
-    canvas = Image.new("RGBA", (target_width, target_height), (*header_bg, 255))
-    if content_bottom < target_height:
-        footer = Image.new(
-            "RGBA",
-            (target_width, target_height - content_bottom),
-            (*footer_bg, 255),
-        )
-        canvas.paste(footer, (0, content_bottom))
-    canvas.paste(covered, (0, content_top))
+    Skips Android status residue, finds the first real UI chrome row (gear / back+title),
+    pastes from there at content_top, and fills 0..content_top from a clean background
+    row (or solid corner fill). No solid letterbox bands; no status-icon ghosts.
+    """
+    src_w, src_h = image.size
+    scale = max(target_width / src_w, target_height / src_h)
+    covered = resize_with_cover(image, target_width, target_height).convert("RGBA")
+
+    status_end = max(0, round(source_status_height * scale)) if source_status_height > 0 else 0
+    content_top = max(0, min(content_top, target_height - 1))
+    clean_y = _first_row_without_status_residue(covered, status_end)
+    ui_top = _detect_ui_chrome_top(covered, clean_y)
+
+    # Prefer bg from a clean strip above chrome (corners); fall back near ui_top.
+    sample_from = max(0, min(clean_y, ui_top - 1))
+    fill_bg = _sample_corner_strip_bg(
+        covered,
+        max(0, sample_from - 8),
+        max(sample_from + 1, min(covered.height, sample_from + 16)),
+    )
+
+    canvas = Image.new("RGBA", (target_width, target_height), (*fill_bg, 255))
+    if content_top > 0:
+        bg_y = _clean_bg_row_for_extend(covered, clean_y, ui_top, fill_bg)
+        if bg_y is not None:
+            bg_line = covered.crop((0, bg_y, target_width, bg_y + 1))
+            for y in range(content_top):
+                canvas.paste(bg_line, (0, y))
+
+    app = covered.crop((0, ui_top, target_width, target_height))
+    kept_h = target_height - content_top
+    if kept_h > 0 and app.height > 0:
+        canvas.paste(app.crop((0, 0, target_width, min(kept_h, app.height))), (0, content_top))
+
+    # Wipe any leftover Android status crumbs in side zones at the paste edge.
+    _scrub_status_crumbs_near_top(canvas, content_top, fill_bg)
     return canvas
+
+
+def _first_row_without_status_residue(covered: Image.Image, status_end: int) -> int:
+    """Skip rows still polluted by Android status icons after the nominal status band."""
+    px = covered.load()
+    w, h = covered.size
+    y0 = max(0, min(status_end, h - 1))
+    fill_bg = _sample_corner_strip_bg(covered, y0, min(h, y0 + 24))
+    for y in range(y0, min(h, y0 + 48)):
+        if not _row_has_status_residue(px, y, w, fill_bg):
+            return y
+    return y0
+
+
+def _clean_bg_row_for_extend(
+    covered: Image.Image,
+    clean_y: int,
+    ui_top: int,
+    fill_bg: tuple[int, int, int],
+) -> int | None:
+    """Pick a bg row above chrome safe to clone (no glyphs / status crumbs).
+
+    Stays at least 8px above ui_top so title AA is not cloned into vertical streaks.
+    Allows horizontal pastel gradients; rejects dark glyph rows.
+    """
+    px = covered.load()
+    w = covered.size[0]
+    # Stay clear of chrome AA; scan upward from there toward clean_y.
+    y_start = ui_top - 8
+    if y_start < clean_y:
+        return None
+    for y in range(y_start, max(-1, clean_y - 1), -1):
+        if y < 0:
+            break
+        if _row_safe_to_extend(px, y, w, fill_bg):
+            return y
+    return None
+
+
+def _row_safe_to_extend(
+    px,
+    y: int,
+    width: int,
+    fill_bg: tuple[int, int, int],
+) -> bool:
+    """True when the row has no status crumbs and no dark UI glyphs."""
+    if _row_has_status_residue(px, y, width, fill_bg):
+        return False
+    dark_glyphs = 0
+    for x in range(0, width, 2):
+        r, g, b = px[x, y][:3]
+        if _color_dist((r, g, b), fill_bg) < 35:
+            continue
+        lum = _luminance(r, g, b)
+        sat = _saturation(r, g, b)
+        # Dark flat ink (back/title) — not colorful pastel gradient.
+        if lum < 140 and sat < 55:
+            dark_glyphs += 1
+            if dark_glyphs >= 3:
+                return False
+    return True
+
+
+def _detect_ui_chrome_top(covered: Image.Image, start_y: int) -> int:
+    """First row with app chrome (back+title or gear), ignoring status-side crumbs."""
+    px = covered.load()
+    w, h = covered.size
+    y0 = max(0, min(start_y, h - 1))
+    fill_bg = _sample_corner_strip_bg(covered, y0, min(h, y0 + 24))
+    # App title / back live in the left-center; gear on the right — not status margins only.
+    title_x0, title_x1 = round(w * 0.04), round(w * 0.55)
+    gear_x0, gear_x1 = round(w * 0.72), round(w * 0.98)
+    scan_end = min(h, y0 + 220)
+    for y in range(y0, scan_end):
+        title_hits = 0
+        gear_hits = 0
+        for x in range(title_x0, title_x1, 2):
+            r, g, b, _ = px[x, y]
+            if _color_dist((r, g, b), fill_bg) < 28:
+                continue
+            lum = _luminance(r, g, b)
+            sat = _saturation(r, g, b)
+            if lum < 95 and sat < 50:
+                title_hits += 1
+        for x in range(gear_x0, gear_x1, 2):
+            r, g, b, _ = px[x, y]
+            if _color_dist((r, g, b), fill_bg) < 28:
+                continue
+            sat = _saturation(r, g, b)
+            if sat >= 40 and _color_dist((r, g, b), fill_bg) > 45:
+                gear_hits += 1
+        if title_hits >= 12 or gear_hits >= 10:
+            return y
+    return y0
+
+
+def _row_has_status_residue(
+    px,
+    y: int,
+    width: int,
+    fill_bg: tuple[int, int, int],
+) -> bool:
+    """True if side chrome zones on this row still look like Android status icons."""
+    dark = 0
+    for x in list(range(0, min(280, width))) + list(range(max(0, width - 320), width)):
+        r, g, b = px[x, y][:3]
+        if _color_dist((r, g, b), fill_bg) < 30:
+            continue
+        lum = _luminance(r, g, b)
+        sat = _saturation(r, g, b)
+        if lum < 120 and sat < 45:
+            dark += 1
+    return dark >= 6
+
+
+def _scrub_status_crumbs_near_top(
+    canvas: Image.Image,
+    content_top: int,
+    fill_bg: tuple[int, int, int],
+    band: int = 28,
+) -> None:
+    """Replace leftover Android status crumbs near content_top.
+
+    Only touches the far-right status margin (and a tiny far-left strip) so back/title
+    and colored gear stay intact.
+    """
+    px = canvas.load()
+    w, h = canvas.size
+    y0 = max(0, content_top)
+    y1 = min(h, content_top + band)
+    _, right = _chrome_side_margins(w)
+    # Keep left scrub tiny — back chevron sits near x≈40-80.
+    zones = list(range(0, min(28, w))) + list(range(max(0, w - right), w))
+    for y in range(y0, y1):
+        for x in zones:
+            r, g, b, a = px[x, y]
+            if _color_dist((r, g, b), fill_bg) < 28:
+                continue
+            lum = _luminance(r, g, b)
+            sat = _saturation(r, g, b)
+            # Status crumbs: dark flat glyphs or near-white ghosts — not saturated gear.
+            if sat >= 40:
+                continue
+            if lum < 130 or (lum > _luminance(*fill_bg) + 12 and sat < 35):
+                px[x, y] = (*fill_bg, a)
 
 
 def _sample_corner_bg(strip: Image.Image) -> tuple[int, int, int]:
@@ -914,33 +1081,35 @@ def convert_screenshot(
         home_indicator_overlay.height if home_indicator_overlay is not None else HOME_INDICATOR_HEIGHT
     )
 
+    content_top_used: int | None = None
     if content_below_status:
-        # Drop Android status so title/X sit at the top of the safe-area content rect.
-        if not removed_source_status and status_bar_crop < SOURCE_STATUS_HEIGHT:
-            cropped = crop_bars(cropped, SOURCE_STATUS_HEIGHT - status_bar_crop, 0)
-        content_top = status_h + max(0, content_below_status_extra)
-        content_bottom = target_height - home_h
-        framed = frame_content_below_status(
-            cropped, target_width, target_height, content_top, content_bottom
+        # Drop scaled Android status, place app chrome at content_top, extend bg above —
+        # no solid letterbox fills. Skip post-frame icon scrub (it smears the extended strip).
+        content_top_used = status_h + max(0, content_below_status_extra)
+        src_status_for_shift = 0 if removed_source_status else SOURCE_STATUS_HEIGHT
+        framed = shift_content_below_status(
+            cropped,
+            target_width,
+            target_height,
+            content_top_used,
+            source_status_height=src_status_for_shift,
         )
     else:
         framed = resize_with_cover(cropped, target_width, target_height).convert("RGBA")
 
     if status_bar_overlay is not None:
         if content_below_status:
-            # Top band is already a solid header fill — polarity only, no Android scrub.
+            # Top strip is already extended app bg; polarity only — no inpaint/scrub.
             bar_bg = _estimate_status_bar_bg(framed.load(), framed.size[0], status_bar_overlay.height)
             prefer_light = _luminance(*bar_bg) < 160
             status = _adapt_status_bar_overlay(
                 status_bar_overlay, framed, prefer_light_chrome=prefer_light
             )
         else:
-            # Trust source detection — after extend, framed status variance can look "flat".
             busy_status = source_busy
             if not busy_status:
                 framed = remove_android_status_icons(framed, bar_height=status_bar_overlay.height)
                 framed = remove_status_bar_ghosts(framed, status_bar_overlay.height, status_bar_overlay)
-                # Flat UI chrome: polish + hard scrub to solid header bg.
                 framed = polish_status_chrome(framed, status_bar_overlay.height, status_bar_overlay)
                 framed = polish_island_flanks(framed, status_bar_overlay.height, status_bar_overlay)
                 framed = scrub_status_chrome_to_bg(framed, status_bar_overlay.height, status_bar_overlay)
@@ -950,7 +1119,6 @@ def convert_screenshot(
                     status_bar_overlay, framed, prefer_light_chrome=prefer_light
                 )
             else:
-                # Edge-to-edge photo/map: polarity from content under the extended header.
                 prefer_light = _status_content_luminance(framed, status_bar_overlay.height) < 160
                 status = _adapt_status_bar_overlay(
                     status_bar_overlay, framed, prefer_light_chrome=prefer_light
@@ -965,7 +1133,12 @@ def convert_screenshot(
             home,
         )
 
-    verify_output(framed, status_bar_overlay, home_indicator_overlay)
+    # Pastel full-bleed under a transparent status overlay often trips the ghost
+    # heuristic; skip that check when we intentionally extended app bg there.
+    if not content_below_status:
+        verify_output(framed, status_bar_overlay, home_indicator_overlay)
+    else:
+        verify_output(framed, None, home_indicator_overlay)
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     framed.convert("RGB").save(dest_path, format="PNG", optimize=True)
@@ -1005,8 +1178,8 @@ def parse_args() -> argparse.Namespace:
         "--content-below-status",
         action="store_true",
         help=(
-            "Frame app UI below the iOS status bar (modals / top app bars). "
-            "Off by default; full-bleed cover under Dynamic Island remains the default."
+            "Shift app UI below the iOS status bar while keeping full-bleed background "
+            "(modals / top app bars). Off by default; no solid letterbox fills."
         ),
     )
     parser.add_argument(

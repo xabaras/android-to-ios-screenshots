@@ -1,12 +1,18 @@
 # android-to-ios-screenshots
 
-**Version:** 1.3.0
+**Version:** 1.4.0
 
 Convert Android app screenshots into PNGs ready for **App Store Connect** (iPhone with Dynamic Island medium display, **1206×2622**) directly into your AI agents of choice.
 
 Built for **KMP/Compose** apps (same UI on Android and iOS): capture screenshots on an Android device or emulator and reuse them for the iOS App Store listing, with an iOS status bar and home indicator, and no visible Android system visuals.
 
 ## Changelog
+
+### 1.4.0
+
+- **`--content-below-status`** rewritten: full-bleed cover, detect first UI chrome row (gear / back+title), place it below the iOS status bar, extend app background into the top strip from a clean bg row (or corner fill) — **no solid letterbox bands**
+- Skips post-frame status inpaint/scrub on that path (polarity only) so the extended strip is not smeared
+- Docs / checklist: reject solid safe-area letterbox fills
 
 ### 1.3.0
 
@@ -142,7 +148,7 @@ android-to-ios-screenshots \
 | `--height`                         | `2622`       | Target height (Dynamic Island medium display)                                  |
 | `--status-bar-crop`                | `0`          | Pixels to crop from top (**keep 0** to preserve header decor) |
 | `--nav-bar-crop`                   | `48`         | Pixels to crop from bottom (Android gesture bar)              |
-| `--content-below-status`           | off          | Frame UI below iOS status bar (modals / top app bars)         |
+| `--content-below-status`           | off          | Shift UI below status bar; keep full-bleed bg (no letterbox)  |
 | `--content-below-status-extra`     | `36`         | Extra px under status overlay before content                  |
 | `--no-ios-status-bar`              | off          | Resize only, no status bar overlay                            |
 | `--no-ios-home-indicator`          | off          | Skip iOS home indicator overlay                               |
@@ -182,6 +188,7 @@ For each output PNG:
 - [ ] Exact dimensions (1206×2622 or requested size)
 - [ ] No Android icons under transparent status bar areas (left, right, beside Dynamic Island)
 - [ ] No flat sage rectangles at top or bottom
+- [ ] With `--content-below-status`: no solid letterbox bands; title / close / gear clear DI; bg continuous under status
 - [ ] Status chrome is white on dark or colored headers (not dark glyphs / color bands)
 - [ ] iOS home indicator visible at the bottom — light on dark UIs, dark on light UIs
 - [ ] App UI content not cropped at the sides
@@ -216,6 +223,8 @@ Source Android PNG
 
 The script uses **cover + crop** (not letterbox): scales to fill 1206×2622, keeps the top edge aligned, and center-crops horizontally. Avoids side bars and keeps the status bar area consistent.
 
+With **`--content-below-status`**, after cover it finds the first app chrome row (gear / back+title) below the Android status band, places that row at `status_h + extra`, and extends the app background into `0..content_top` from a clean bg row (fallback: corner fill). The bottom stays full-bleed with only the home-indicator overlay — no solid footer pad. Status inpaint/scrub is skipped on this path (overlay polarity only).
+
 ### Android icon removal (targeted inpainting)
 
 It does **not** replace entire bands with a flat median color (that produced visible sage rectangles). Instead:
@@ -249,6 +258,7 @@ Generated from an iOS Simulator screenshot; normal runs reuse them (home indicat
 
 - `--status-bar-crop` **> 0** — crops decorative circles under the status bar
 - **Full-band flatten** — produces rectangular sage patches (replaced by targeted inpainting)
+- **Solid letterbox fills** for safe-area clearance — use `--content-below-status` (shift + bg extend), do not pad with edge-row averages
 - **Copying the script into app repos** — keep it in this skill; use the CLI from app projects
 
 ## License / notes
